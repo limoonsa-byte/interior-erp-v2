@@ -100,10 +100,9 @@ export function Sidebar() {
         {!collapsed && (
           <button
             type="button"
-            onClick={() => {
-              document.cookie =
-                "company=; Max-Age=0; path=/; SameSite=Lax";
-              window.location.href = "/login";
+            onClick={async () => {
+              const result = await fetch("/api/company/logout", { method: "POST" });
+              if (result.ok) window.location.href = "/login";
             }}
             className="flex flex-col items-start text-left"
           >

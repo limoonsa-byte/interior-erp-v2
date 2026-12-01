@@ -603,6 +603,14 @@ async function migrate() {
       console.log("[migrate] blank_qty_zero_to_null_v1 already applied");
     }
 
+    await sql`CREATE TABLE IF NOT EXISTS wall_drive_accounts (
+      company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      employee_id INTEGER NOT NULL REFERENCES company_pics(id) ON DELETE CASCADE,
+      google_id TEXT NOT NULL,
+      email TEXT NOT NULL,
+      refresh_cipher TEXT NOT NULL,
+      PRIMARY KEY (company_id, employee_id)
+    )`;
     console.log("[migrate] 완료");
   } catch (err) {
     console.error("[migrate] 실패:", err.message);

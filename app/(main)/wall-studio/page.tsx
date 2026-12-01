@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
+import { mountDrive } from "@/lib/wall-drive-client";
 import { ExternalLink } from "lucide-react";
 
 /** Wall Studio 도면 웹앱. 환경변수 NEXT_PUBLIC_WALL_STUDIO_URL 로 덮어쓸 수 있음 */
@@ -15,18 +17,25 @@ function getWallStudioUrl(): string {
 
 export default function WallStudioPage() {
   const url = getWallStudioUrl();
+  const [full, setFull] = useState(false);
+  useEffect(() => { setFull(new URLSearchParams(window.location.search).get("view") === "full"); }, []);
+  const frame = useRef<HTMLIFrameElement>(null);
+  useEffect(() => {
+    if (frame.current) return mountDrive(frame.current, new URL(url).origin);
+  }, [url]);
 
   return (
-    <div className="relative h-[calc(100dvh-3.5rem)] min-h-[480px] bg-white">
+    <div className={full ? "fixed inset-0 z-50 bg-white" : "relative h-[calc(100dvh-3.5rem)] min-h-[480px] bg-white"}>
       <iframe
+        ref={frame}
         title="Wall Studio"
         src={url}
         className="h-full w-full border-0 bg-white"
         allow="clipboard-read; clipboard-write; fullscreen"
         referrerPolicy="no-referrer-when-downgrade"
       />
-      <a
-        href={url}
+      {!full && <a
+        href="/wall-studio?view=full"
         target="_blank"
         rel="noopener noreferrer"
         title="새 창에서 열기"
@@ -34,7 +43,7 @@ export default function WallStudioPage() {
       >
         <ExternalLink className="h-3.5 w-3.5" />
         새 창
-      </a>
+      </a>}
     </div>
   );
 }
