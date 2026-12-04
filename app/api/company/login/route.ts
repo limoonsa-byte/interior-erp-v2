@@ -1,3 +1,4 @@
+import { setDrawingSession } from "@/lib/wall-drawing-session";
 import { sql } from "@vercel/postgres";
 import { NextResponse } from "next/server";
 
@@ -98,6 +99,7 @@ export async function POST(request: Request) {
       }
     );
 
+    await setDrawingSession(response, company.id, pic.id);
     return response;
   } catch (err) {
     console.error("company login error:", err);
