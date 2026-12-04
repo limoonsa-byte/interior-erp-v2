@@ -51,6 +51,14 @@ function getTodayDateLocal(): string {
   return `${y}-${m}-${day}`;
 }
 
+/** 명시한 0%는 유지하고, 누락되거나 잘못된 값에만 기본값을 적용한다. */
+function normalizeEstimatePercent(value: unknown, fallback: number): number {
+  if (value == null || (typeof value === "string" && value.trim() === "")) return fallback;
+  if (typeof value !== "number" && typeof value !== "string") return fallback;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? Math.min(100, Math.max(0, Math.round(numeric))) : fallback;
+}
+
 function formatNumber(n: number): string {
   return n.toLocaleString("ko-KR");
 }
@@ -441,10 +449,10 @@ function EstimateForm({
   });
   const [note, setNote] = useState(estimate?.note ?? consultationPreFill?.copyFrom?.note ?? "");
   const [overheadPercent, setOverheadPercent] = useState(
-    estimate?.overheadPercent ?? consultationPreFill?.copyFrom?.overheadPercent ?? 5
+    normalizeEstimatePercent(estimate?.overheadPercent ?? consultationPreFill?.copyFrom?.overheadPercent, 5)
   );
   const [profitPercent, setProfitPercent] = useState(
-    estimate?.profitPercent ?? consultationPreFill?.copyFrom?.profitPercent ?? 10
+    normalizeEstimatePercent(estimate?.profitPercent ?? consultationPreFill?.copyFrom?.profitPercent, 10)
   );
   const [items, setItems] = useState<EstimateItem[]>(() =>
     mapItemsForForm(estimate?.items?.length ? estimate.items : consultationPreFill?.copyFrom?.items)
@@ -469,8 +477,8 @@ function EstimateForm({
 
   useEffect(() => {
     if (estimate != null) {
-      setOverheadPercent(estimate.overheadPercent ?? 5);
-      setProfitPercent(estimate.profitPercent ?? 10);
+      setOverheadPercent(normalizeEstimatePercent(estimate.overheadPercent, 5));
+      setProfitPercent(normalizeEstimatePercent(estimate.profitPercent, 10));
     }
   }, [estimate?.id, estimate?.overheadPercent, estimate?.profitPercent]);
 
@@ -1187,8 +1195,8 @@ function EstimateForm({
 
   /** 수량 빈칸만 제외 (0·음수·양수는 합계·미리보기 포함) */
   const subtotal = items.reduce((sum, it) => (hasQtyValue(it.qty) ? sum + amount(it) : sum), 0);
-  const overheadRate = (Number(overheadPercent) || 5) / 100;
-  const profitRate = (Number(profitPercent) || 10) / 100;
+  const overheadRate = normalizeEstimatePercent(overheadPercent, 5) / 100;
+  const profitRate = normalizeEstimatePercent(profitPercent, 10) / 100;
   const overheadAmount = Math.floor(subtotal * overheadRate);
   const profitAmount = Math.floor(subtotal * profitRate);
   const total = subtotal + overheadAmount + profitAmount;
@@ -1286,8 +1294,8 @@ function EstimateForm({
           note: note.trim(),
           picName: consultationPic.trim() || undefined,
           processOrder: processOrder.length > 0 ? processOrder : undefined,
-          overheadPercent: Math.min(100, Math.max(0, Math.round(Number(overheadPercent) || 0))),
-          profitPercent: Math.min(100, Math.max(0, Math.round(Number(profitPercent) || 0))),
+          overheadPercent: normalizeEstimatePercent(overheadPercent, 5),
+          profitPercent: normalizeEstimatePercent(profitPercent, 10),
           items: items.map((it) => ({
             processGroup: it.processGroup ?? "",
             category: it.category,
@@ -2281,8 +2289,8 @@ function EstimateForm({
                   processRows.push({ name: displayName, amount: groupTotal });
                 });
                 const mainSubtotal = processRows.reduce((s, r) => s + r.amount, 0);
-                const overheadRate = (Number(overheadPercent) || 5) / 100;
-                const profitRate = (Number(profitPercent) || 10) / 100;
+                const overheadRate = normalizeEstimatePercent(overheadPercent, 5) / 100;
+                const profitRate = normalizeEstimatePercent(profitPercent, 10) / 100;
                 const overhead = Math.floor(mainSubtotal * overheadRate);
                 const profit = Math.floor(mainSubtotal * profitRate);
                 const adjustedAmount = Math.floor((mainSubtotal + overhead + profit) / 10000) * 10000;
@@ -2354,7 +2362,7 @@ function EstimateForm({
                           <td className="border border-gray-300 p-1.5 text-center"></td>
                           <td className="border border-gray-300 p-1.5 text-center text-gray-800">공과잡비</td>
                           <td className="border border-gray-300 p-1.5 text-center">%</td>
-                          <td className="border border-gray-300 p-1.5 text-center">{Number(overheadPercent) || 5}</td>
+                          <td className="border border-gray-300 p-1.5 text-center">{normalizeEstimatePercent(overheadPercent, 5)}</td>
                           <td className="border border-gray-300 p-1.5 text-right tabular-nums text-gray-800 whitespace-nowrap">{formatNumber(overhead)}</td>
                           <td className="border border-gray-300 p-1.5" />
                         </tr>
@@ -2362,7 +2370,7 @@ function EstimateForm({
                           <td className="border border-gray-300 p-1.5 text-center"></td>
                           <td className="border border-gray-300 p-1.5 text-center text-gray-800">이     윤</td>
                           <td className="border border-gray-300 p-1.5 text-center">%</td>
-                          <td className="border border-gray-300 p-1.5 text-center">{Number(profitPercent) || 10}</td>
+                          <td className="border border-gray-300 p-1.5 text-center">{normalizeEstimatePercent(profitPercent, 10)}</td>
                           <td className="border border-gray-300 p-1.5 text-right tabular-nums text-gray-800 whitespace-nowrap">{formatNumber(profit)}</td>
                           <td className="border border-gray-300 p-1.5" />
                         </tr>
@@ -3014,8 +3022,8 @@ export default function EstimatePage() {
                             (Number(i.qty) || 0) * (Number(i.laborUnitPrice ?? 0) || 0),
                           0
                         );
-                        const ohRate = (Number(est.overheadPercent) ?? 5) / 100;
-                        const prRate = (Number(est.profitPercent) ?? 10) / 100;
+                        const ohRate = normalizeEstimatePercent(est.overheadPercent, 5) / 100;
+                        const prRate = normalizeEstimatePercent(est.profitPercent, 10) / 100;
                         const total = subtotal + Math.floor(subtotal * ohRate) + Math.floor(subtotal * prRate);
                         const actions = (
                           <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap">
@@ -3045,8 +3053,8 @@ export default function EstimatePage() {
                                   additional: true,
                                   copyFrom: {
                                     note: est.note ?? "",
-                                    overheadPercent: est.overheadPercent ?? 5,
-                                    profitPercent: est.profitPercent ?? 10,
+                                    overheadPercent: normalizeEstimatePercent(est.overheadPercent, 5),
+                                    profitPercent: normalizeEstimatePercent(est.profitPercent, 10),
                                     processOrder: est.processOrder,
                                     items: (est.items ?? []).map((i) => ({ ...i })),
                                   },
