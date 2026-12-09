@@ -28,8 +28,8 @@ function unseal(value: string, owner: Owner) {
   return Buffer.concat([cipher.update(bytes), cipher.final()]).toString("utf8");
 }
 function client() {
-  const id = process.env.GOOGLE_CLIENT_ID;
-  const secret = process.env.GOOGLE_CLIENT_SECRET;
+  const id = process.env.GOOGLE_CLIENT_ID?.trim();
+  const secret = process.env.GOOGLE_CLIENT_SECRET?.trim();
   if (!id || !secret) throw new Error("OAuth configuration missing");
   return { id, secret };
 }
@@ -38,7 +38,7 @@ function callback(request: Request) {
 }
 async function exchange(params: Record<string, string>) {
   const { id, secret } = client();
-  return fetch("https://oauth2.googleapis.com/token", { method: "POST", cache: "no-store",
+  return fetch("https://oauth2.googleapis.com/token", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ ...params, client_id: id, client_secret: secret }) });
 }
 function finished(message: string, status: number) {
@@ -61,7 +61,13 @@ export async function GET(request: Request) {
     const code = params.get("code");
     if (!code) return finished("구글 드라이브 연결을 취소했습니다.", 400);
     const result = await exchange({ code, code_verifier: flow.verifier, grant_type: "authorization_code", redirect_uri: callback(request) });
-    if (!result.ok) return finished("구글 승인을 완료하지 못했습니다.", 400);
+    if (!result.ok) {
+      const failure = await result.json().catch(() => ({}));
+      const allowed = ["invalid_client", "unauthorized_client", "invalid_grant", "invalid_request", "redirect_uri_mismatch", "access_denied", "temporarily_unavailable", "server_error"];
+      const reason = allowed.includes(failure.error) ? failure.error : "token_exchange_failed";
+      console.warn("Wall Drive OAuth exchange failed", { status: result.status, reason });
+      return finished("구글 승인 처리 실패 (" + reason + "). ERP 관리자에게 이 오류명만 전달해 주세요.", 400);
+    }
     const grant = await result.json();
     if (!grant.refresh_token || !String(grant.scope).split(" ").includes("https://www.googleapis.com/auth/drive.file")) return finished("도면 파일 접근을 승인한 뒤 다시 연결하세요.", 400);
     const user = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { Authorization: "Bearer " + grant.access_token }, cache: "no-store" });
