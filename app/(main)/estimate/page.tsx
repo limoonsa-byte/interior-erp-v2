@@ -1,5 +1,6 @@
 "use client";
 
+import { estimateProcessKey, estimateProcessName, estimateProcessOrder, estimateProcessPayload, groupEstimateProcesses } from "@/lib/estimate-process-groups";
 import React, { useEffect, useLayoutEffect, useMemo, useState, useRef, useCallback } from "react";
 import { GripVertical } from "lucide-react";
 import { estimateListTitle, orderEstimateGroup, resolveGroupProjectTitle, isAdditionalEstimateTitle } from "@/lib/projectTitle";
@@ -150,6 +151,7 @@ function itemTextColorHex(value: unknown): string {
 
 type EstimateItem = {
   processGroup?: string;
+  processGroupId?: string;
   category: string;
   spec: string;
   unit: string;
@@ -238,34 +240,14 @@ function mapItemsForForm(source: EstimateItem[] | undefined): EstimateItem[] {
 }
 
 function processOrderFromItems(items: EstimateItem[] | undefined, saved?: string[]): string[] {
-  if (saved && saved.length > 0) return saved;
-  const order: string[] = [];
-  const seen = new Set<string>();
-  (items ?? []).forEach((i) => {
-    const g = i.processGroup ?? "";
-    if (g && !seen.has(g)) {
-      seen.add(g);
-      order.push(g);
-    }
-  });
-  return order;
+  return estimateProcessOrder(items ?? [], saved);
 }
 
 const ESTIMATE_ITEM_DND_MIME = "application/x-estimate-item-row";
 
 /** 공정 순서 + 배열 인덱스 기준 화면 표시 순서 */
 function getSortedItemIndices(items: EstimateItem[], processOrder: string[]): number[] {
-  const orderMap = new Map(processOrder.map((name, idx) => [name, idx]));
-  return items
-    .map((_, i) => i)
-    .sort((a, b) => {
-      const pa = items[a].processGroup ?? "";
-      const pb = items[b].processGroup ?? "";
-      const ia = orderMap.get(pa) ?? processOrder.length;
-      const ib = orderMap.get(pb) ?? processOrder.length;
-      if (ia !== ib) return ia - ib;
-      return a - b;
-    });
+  return groupEstimateProcesses(items, processOrder).flatMap((group) => group.indices);
 }
 
 /**
@@ -292,14 +274,13 @@ function reorderEstimateItems(
   const toPos = sorted.indexOf(toTargetIndex);
   if (fromPos < 0 || toPos < 0) return items;
 
+  const target = items[toTargetIndex];
+  const targetProcess = { processGroup: target.processGroup, processGroupId: target.processGroupId };
   let insertPos = insertBefore ? toPos : toPos + 1;
   if (fromPos === insertPos || fromPos + 1 === insertPos) {
     // 위치는 같고 공정만 다른 경우(드롭 대상 공정으로 맞춤)
-    const targetGroup = items[toTargetIndex].processGroup ?? "";
-    if ((items[fromIndex].processGroup ?? "") === targetGroup) return items;
-    return items.map((it, i) =>
-      i === fromIndex ? { ...it, processGroup: targetGroup } : it
-    );
+    if (estimateProcessKey(items[fromIndex]) === estimateProcessKey(items[toTargetIndex])) return items;
+    return items.map((it, i) => i === fromIndex ? { ...it, ...targetProcess } : it);
   }
 
   const nextSorted = [...sorted];
@@ -307,14 +288,7 @@ function reorderEstimateItems(
   if (fromPos < insertPos) insertPos -= 1;
   nextSorted.splice(insertPos, 0, fromIndex);
 
-  const newGroup = items[toTargetIndex].processGroup ?? "";
-  return nextSorted.map((idx) => {
-    const it = items[idx];
-    if (idx === fromIndex && (it.processGroup ?? "") !== newGroup) {
-      return { ...it, processGroup: newGroup };
-    }
-    return it;
-  });
+  return nextSorted.map((idx) => idx === fromIndex ? { ...items[idx], ...targetProcess } : items[idx]);
 }
 
 function materialAmount(item: EstimateItem): number {
@@ -528,13 +502,7 @@ function EstimateForm({
     );
   });
   const [processOrderModalOpen, setProcessOrderModalOpen] = useState(false);
-  /** 공정 순서 ref - addNewSection에서 항상 맨 뒤에 추가되도록 최신값 참조 */
-  const processOrderRef = useRef<string[]>([]);
-  processOrderRef.current = processOrder;
-  /** 현재 items ref - addNewSection에서 순서를 items 기준으로 계산해 새 공정을 맨 뒤에 붙이기 위함 */
-  const itemsRef = useRef<EstimateItem[]>([]);
-  itemsRef.current = items;
-  /** 공정 섹션 접기 상태: key = processGroup 이름, true면 접힌 상태 */
+  /** 공정 섹션 접기 상태: key = 공정 ID, true면 접힌 상태 */
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   /** 항목 행 드래그 순서 변경 */
   const [draggingItemIndex, setDraggingItemIndex] = useState<number | null>(null);
@@ -594,7 +562,7 @@ function EstimateForm({
       const order: string[] = [];
       const seen = new Set<string>();
       items.forEach((i) => {
-        const g = i.processGroup ?? "";
+        const g = estimateProcessKey(i);
         if (g && !seen.has(g)) {
           seen.add(g);
           order.push(g);
@@ -604,35 +572,8 @@ function EstimateForm({
     }
   }, [items, processOrder.length]);
 
-  /** 공정 그룹 이름 목록 (전체접기/전체 펼치기용) */
-  const processGroupNames = useMemo(() => {
-    const orderMap = new Map(processOrder.map((name, idx) => [name, idx]));
-    const sortedIndices = items
-      .map((_, i) => i)
-      .sort((a, b) => {
-        const pa = items[a].processGroup ?? "";
-        const pb = items[b].processGroup ?? "";
-        const ia = orderMap.get(pa) ?? processOrder.length;
-        const ib = orderMap.get(pb) ?? processOrder.length;
-        if (ia !== ib) return ia - ib;
-        return a - b;
-      });
-    const groups: string[] = [];
-    let currentName = "";
-    let currentIndices: number[] = [];
-    sortedIndices.forEach((idx) => {
-      const name = items[idx].processGroup ?? "";
-      if (name !== currentName) {
-        if (currentIndices.length > 0) groups.push(currentName);
-        currentName = name;
-        currentIndices = [idx];
-      } else {
-        currentIndices.push(idx);
-      }
-    });
-    if (currentIndices.length > 0) groups.push(currentName);
-    return groups;
-  }, [items, processOrder]);
+  const processGroups = useMemo(() => groupEstimateProcesses(items, processOrder), [items, processOrder]);
+  const processGroupNames = processGroups.map((group) => group.key);
 
   // 회사 정보에서 API URL·회사명 가져오기
   useEffect(() => {
@@ -671,21 +612,20 @@ function EstimateForm({
   const pendingFocusItemIndexRef = useRef<number | null>(null);
 
   /** 해당 공정(그룹) 아래에 항목 한 줄 추가. indices = 그 그룹의 item 인덱스들 */
-  const addRowToProcess = (processGroupName: string, indices: number[]) => {
-    if (indices.length === 0) {
-      setItems((prev) => {
-        pendingFocusItemIndexRef.current = prev.length;
-        return [...prev, { ...emptyItem, processGroup: processGroupName }];
-      });
-      return;
-    }
-    const lastIdx = Math.max(...indices);
+  const addRowToProcess = (indices: number[]) => {
     setItems((prev) => {
-      const insertAt = lastIdx + 1;
+      const anchor = prev[indices[0]];
+      if (!anchor) return prev;
+      const insertAt = Math.max(...indices) + 1;
       pendingFocusItemIndexRef.current = insertAt;
-      const newItem: EstimateItem = { ...emptyItem, processGroup: processGroupName };
+      const newItem: EstimateItem = {
+        ...emptyItem,
+        processGroup: anchor.processGroup,
+        processGroupId: anchor.processGroupId,
+      };
       return [...prev.slice(0, insertAt), newItem, ...prev.slice(insertAt)];
     });
+    markDirty();
   };
 
   useLayoutEffect(() => {
@@ -704,23 +644,14 @@ function EstimateForm({
       /* ignore */
     }
   }, [items]);
-  /** 공정 추가: 새 공정을 제일 마지막(맨 밑)에 배치 */
+  /** 공정명과 별개인 ID로 새 공정을 맨 아래 추가한다. */
   const addNewSection = () => {
-    const newId = `\u200B${Date.now()}`;
-    const currentItems = itemsRef.current;
-    const orderFromItems: string[] = [];
-    const seen = new Set<string>();
-    currentItems.forEach((i) => {
-      const g = i.processGroup ?? "";
-      if (g && !seen.has(g)) {
-        seen.add(g);
-        orderFromItems.push(g);
-      }
-    });
-    setItems((prev) => [...prev, { ...emptyItem, processGroup: newId }]);
-    setProcessOrder([...orderFromItems, newId]);
+    const processGroupId = `process:${crypto.randomUUID()}`;
+    setItems((prev) => [...prev, { ...emptyItem, processGroupId }]);
+    setProcessOrder((prev) => [...new Set([...prev, ...processGroupNames, processGroupId])]);
+    markDirty();
   };
-  
+
   const loadSmartFieldList = () => {
     const url = smartFieldListUrl.trim();
     if (!url) {
@@ -796,19 +727,7 @@ function EstimateForm({
       textColor: normalizeItemTextColor(i.textColor),
     }));
     setItems(normalized.length > 0 ? normalized : [{ ...emptyItem }]);
-    if (t.processOrder && t.processOrder.length > 0) setProcessOrder(t.processOrder);
-    else if (normalized.length > 0) {
-      const order: string[] = [];
-      const seen = new Set<string>();
-      normalized.forEach((i) => {
-        const g = i.processGroup ?? "";
-        if (g && !seen.has(g)) {
-          seen.add(g);
-          order.push(g);
-        }
-      });
-      if (order.length > 0) setProcessOrder(order);
-    }
+    setProcessOrder(processOrderFromItems(normalized, t.processOrder));
     setNote(typeof (t as { note?: string }).note === "string" ? (t as { note?: string }).note ?? "" : "");
     setCustomTemplateModalOpen(false);
   };
@@ -827,9 +746,11 @@ function EstimateForm({
   };
 
   const handleSaveTemplate = () => {
+    const ordered = estimateProcessPayload(items, processOrder);
     const payload = {
-      items: items.map((it) => ({
-        processGroup: it.processGroup ?? "",
+      items: ordered.items.map((it) => ({
+        processGroup: estimateProcessName(it),
+        processGroupId: estimateProcessKey(it),
         category: it.category,
         spec: it.spec,
         unit: it.unit,
@@ -839,7 +760,7 @@ function EstimateForm({
         note: it.note,
         textColor: normalizeItemTextColor(it.textColor),
       })),
-      processOrder,
+      processOrder: ordered.processOrder,
       note,
     };
     if (saveTemplateTargetId != null) {
@@ -888,31 +809,7 @@ function EstimateForm({
   const exportToExcel = async () => {
     try {
       const ExcelJS = await import("exceljs");
-      const orderMap = new Map(processOrder.map((name, idx) => [name, idx]));
-      const sortedIndices = items
-        .map((_, i) => i)
-        .sort((a, b) => {
-          const pa = items[a].processGroup ?? "";
-          const pb = items[b].processGroup ?? "";
-          const ia = orderMap.get(pa) ?? processOrder.length;
-          const ib = orderMap.get(pb) ?? processOrder.length;
-          if (ia !== ib) return ia - ib;
-          return a - b;
-        });
-      const groups: { name: string; indices: number[] }[] = [];
-      let currentName = "";
-      let currentIndices: number[] = [];
-      sortedIndices.forEach((idx) => {
-        const name = items[idx].processGroup ?? "";
-        if (name !== currentName) {
-          if (currentIndices.length > 0) groups.push({ name: currentName, indices: currentIndices });
-          currentName = name;
-          currentIndices = [idx];
-        } else {
-          currentIndices.push(idx);
-        }
-      });
-      if (currentIndices.length > 0) groups.push({ name: currentName, indices: currentIndices });
+      const groups = processGroups;
 
       const ROW_TYPE_COL = 7; // H열(0-based): 행구분. 수량 열 없이 저장
       const data: (string | number)[][] = [
@@ -926,7 +823,7 @@ function EstimateForm({
         ["no", "품목", "규격", "단위", "재료비단가", "노무비단가", "비고", "행구분"],
       ];
       groups.forEach((grp) => {
-        const displayName = grp.name.startsWith("\u200B") ? "" : grp.name;
+        const displayName = grp.name;
         data.push([displayName, "#", "", "", "", "", "", "공정"]);
         grp.indices.forEach((origIdx, subNo) => {
           const it = items[origIdx];
@@ -1087,6 +984,7 @@ function EstimateForm({
         const processOrderSeen: string[] = [];
         const newItems: EstimateItem[] = [];
         let currentProcess = "";
+        let currentProcessId: string | undefined;
         const headerRowMatch = (r: number) =>
           get(r, 0).toLowerCase() === "no" || (get(r, 1) === "품목" && get(r, 2) === "규격");
         for (let r = dataStart; r < rows.length; r++) {
@@ -1114,17 +1012,18 @@ function EstimateForm({
           const aIsNumber = /^\d+$/.test(a);
           const isProcessNameRow = rowType === "공정" || (b === "#" && !aIsNumber) || (!!a && noItemCols && !aIsNumber);
           if (isProcessNameRow) {
-            currentProcess = b === "#" ? (a || currentProcess) : a;
-            if (currentProcess && !processOrderSeen.includes(currentProcess)) processOrderSeen.push(currentProcess);
+            currentProcess = a;
+            currentProcessId = `process:${crypto.randomUUID()}`;
             continue;
           }
           // A열 숫자 + B열 "#" 행은 공정 표시가 아닌 잘못된 행으로 간주하고 무시
           if (b === "#" && aIsNumber) continue;
-          if (!currentProcess && !a && !b && !c) continue;
-          const processGroup = currentProcess || (newItems.length ? newItems[newItems.length - 1].processGroup ?? "" : "");
-          if (!processOrderSeen.includes(processGroup)) processOrderSeen.push(processGroup);
+          if (!currentProcessId && !a && !b && !c) continue;
+          const process = { processGroup: currentProcess, processGroupId: currentProcessId };
+          const key = estimateProcessKey(process);
+          if (!processOrderSeen.includes(key)) processOrderSeen.push(key);
           newItems.push({
-            processGroup,
+            ...process,
             category: b,
             spec: c,
             unit: d || "식",
@@ -1136,11 +1035,8 @@ function EstimateForm({
         }
         if (newItems.length > 0) {
           setItems(newItems);
-          setProcessOrder(
-            processOrderSeen.length > 0
-              ? processOrderSeen
-              : [...new Set(newItems.map((i) => i.processGroup ?? "").filter((x): x is string => x !== ""))]
-          );
+          setProcessOrder(processOrderSeen);
+          markDirty();
         } else {
           alert("엑셀에서 항목을 찾지 못했습니다. no/품목/규격 헤더 다음 행부터 공정명(한 행) 또는 품목·규격·단위·수량이 있는 행이 있어야 합니다.");
         }
@@ -1154,8 +1050,9 @@ function EstimateForm({
 
   const removeRow = (idx: number) => {
     if (items.length <= 1) return;
-    const group = items[idx]?.processGroup ?? "";
-    const groupRemains = items.some((it, i) => i !== idx && (it.processGroup ?? "") === group);
+    if (!items[idx]) return;
+    const group = estimateProcessKey(items[idx]);
+    const groupRemains = items.some((it, i) => i !== idx && estimateProcessKey(it) === group);
     setItems((prev) => prev.filter((_, i) => i !== idx));
     if (!groupRemains) {
       setProcessOrder((prev) => prev.filter((name) => name !== group));
@@ -1187,7 +1084,7 @@ function EstimateForm({
     setItems((prev) => {
       const next = [...prev];
       indices.forEach((i) => {
-        next[i] = { ...next[i], processGroup: newName };
+        next[i] = { ...next[i], processGroupId: estimateProcessKey(next[i]), processGroup: newName };
       });
       return next;
     });
@@ -1279,6 +1176,7 @@ function EstimateForm({
     async (opts: { silent: boolean }) => {
       setSaving(true);
       try {
+        const ordered = estimateProcessPayload(items, processOrder);
         const payload = {
           consultationId:
             estimate?.consultationId ??
@@ -1293,11 +1191,12 @@ function EstimateForm({
           estimateDate: estimateDate || undefined,
           note: note.trim(),
           picName: consultationPic.trim() || undefined,
-          processOrder: processOrder.length > 0 ? processOrder : undefined,
+          processOrder: ordered.processOrder,
           overheadPercent: normalizeEstimatePercent(overheadPercent, 5),
           profitPercent: normalizeEstimatePercent(profitPercent, 10),
-          items: items.map((it) => ({
-            processGroup: it.processGroup ?? "",
+          items: ordered.items.map((it) => ({
+            processGroup: estimateProcessName(it),
+            processGroupId: estimateProcessKey(it),
             category: it.category,
             spec: it.spec,
             unit: it.unit,
@@ -1359,11 +1258,11 @@ function EstimateForm({
   });
 
   /** 공정과 그 안의 항목을 함께 삭제. 마지막 공정이면 빈 항목 한 줄만 남긴다. */
-  const removeProcess = (processName: string) => {
-    const label = processName.startsWith("\u200B") ? "새 공정" : processName.trim() || "이름 없는 공정";
+  const removeProcess = (processName: string, displayName: string) => {
+    const label = displayName.trim() || "이름 없는 공정";
     if (!window.confirm(`「${label}」 공정을 삭제할까요?\n이 공정의 항목도 함께 삭제됩니다.`)) return;
     setItems((prev) => {
-      const next = prev.filter((it) => (it.processGroup ?? "") !== processName);
+      const next = prev.filter((it) => estimateProcessKey(it) !== processName);
       return next.length > 0 ? next : [{ ...emptyItem }];
     });
     setProcessOrder((prev) => prev.filter((name) => name !== processName));
@@ -1809,31 +1708,7 @@ function EstimateForm({
           </thead>
           <tbody>
             {(() => {
-              const orderMap = new Map(processOrder.map((name, idx) => [name, idx]));
-              const sortedIndices = items
-                .map((_, i) => i)
-                .sort((a, b) => {
-                  const pa = items[a].processGroup ?? "";
-                  const pb = items[b].processGroup ?? "";
-                  const ia = orderMap.get(pa) ?? processOrder.length;
-                  const ib = orderMap.get(pb) ?? processOrder.length;
-                  if (ia !== ib) return ia - ib;
-                  return a - b;
-                });
-              const groups: { name: string; indices: number[] }[] = [];
-              let currentName = "";
-              let currentIndices: number[] = [];
-              sortedIndices.forEach((idx) => {
-                const name = items[idx].processGroup ?? "";
-                if (name !== currentName) {
-                  if (currentIndices.length > 0) groups.push({ name: currentName, indices: currentIndices });
-                  currentName = name;
-                  currentIndices = [idx];
-                } else {
-                  currentIndices.push(idx);
-                }
-              });
-              if (currentIndices.length > 0) groups.push({ name: currentName, indices: currentIndices });
+              const groups = processGroups;
 
               const rows: React.ReactNode[] = [];
               const toggleSection = (name: string) => {
@@ -1852,15 +1727,14 @@ function EstimateForm({
                 });
                 const groupTotal = groupMat + groupLabor;
                 runningTotal += groupTotal;
-                const isNewSection = /^\u200B/.test(grp.name);
-                const isCollapsed = collapsedSections[grp.name] === true;
-                const displayName = isNewSection ? "" : grp.name;
+                const isCollapsed = collapsedSections[grp.key] === true;
+                const displayName = grp.name;
                 rows.push(
-                  <tr key={`h-${grp.indices[0]}`} className="border-b border-gray-200 bg-gray-100">
+                  <tr key={`h-${grp.key}`} className="border-b border-gray-200 bg-gray-100">
                     <td className="p-2 align-top">
                       <button
                         type="button"
-                        onClick={() => toggleSection(grp.name)}
+                        onClick={() => toggleSection(grp.key)}
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-gray-300 bg-white text-gray-600 hover:bg-gray-50"
                         title={isCollapsed ? "펼치기" : "접기"}
                         aria-label={isCollapsed ? "펼치기" : "접기"}
@@ -1875,9 +1749,7 @@ function EstimateForm({
                           className="max-w-xs flex-1 rounded border border-gray-300 bg-white px-2 py-1.5 font-semibold text-gray-800 min-w-0"
                           value={displayName}
                           onChange={(e) => {
-                            const v = e.target.value;
-                            updateProcessGroupForIndices(grp.indices, v);
-                            setProcessOrder((prev) => prev.map((p) => (p === grp.name ? v : p)));
+                            updateProcessGroupForIndices(grp.indices, e.target.value);
                           }}
                           placeholder="가설철거, 목공사 등 (숫자 가능)"
                         />
@@ -1887,7 +1759,7 @@ function EstimateForm({
                         {!isCollapsed && (
                           <button
                             type="button"
-                            onClick={() => addRowToProcess(grp.name, grp.indices)}
+                            onClick={() => addRowToProcess(grp.indices)}
                             className="rounded border border-blue-500 bg-white px-3 py-1.5 text-sm font-medium text-blue-600 hover:bg-blue-50"
                           >
                             + 항목 추가
@@ -1895,7 +1767,7 @@ function EstimateForm({
                         )}
                         <button
                           type="button"
-                          onClick={() => removeProcess(grp.name)}
+                          onClick={() => removeProcess(grp.key, grp.name)}
                           className="rounded border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-600 hover:bg-red-50"
                         >
                           공정 삭제
@@ -2253,36 +2125,12 @@ function EstimateForm({
           <div className="estimate-preview-print-wrap flex-1 min-h-0 overflow-auto p-4 flex justify-center" id="estimate-preview-print" ref={previewPrintRef}>
             <div className="mx-auto max-w-3xl w-full min-w-0 shrink-0 text-sm estimate-preview-body">
               {(() => {
-                const orderMap = new Map(processOrder.map((name, idx) => [name, idx]));
-                const sortedIndices = items
-                  .map((_, i) => i)
-                  .sort((a, b) => {
-                    const pa = items[a].processGroup ?? "";
-                    const pb = items[b].processGroup ?? "";
-                    const ia = orderMap.get(pa) ?? processOrder.length;
-                    const ib = orderMap.get(pb) ?? processOrder.length;
-                    if (ia !== ib) return ia - ib;
-                    return a - b;
-                  });
-                const groups: { name: string; indices: number[] }[] = [];
-                let currentName = "";
-                let currentIndices: number[] = [];
-                sortedIndices.forEach((idx) => {
-                  const name = items[idx].processGroup ?? "";
-                  if (name !== currentName) {
-                    if (currentIndices.length > 0) groups.push({ name: currentName, indices: currentIndices });
-                    currentName = name;
-                    currentIndices = [idx];
-                  } else {
-                    currentIndices.push(idx);
-                  }
-                });
-                if (currentIndices.length > 0) groups.push({ name: currentName, indices: currentIndices });
+                const groups = processGroups;
                 const processRows: { name: string; amount: number }[] = [];
                 groups.forEach((grp) => {
                   const visibleIndices = grp.indices.filter((i) => hasQtyValue(items[i].qty));
                   if (visibleIndices.length === 0) return;
-                  const displayName = grp.name.startsWith("\u200B") ? "" : grp.name;
+                  const displayName = grp.name;
                   if (!displayName) return;
                   let groupTotal = 0;
                   visibleIndices.forEach((idx) => { groupTotal += amount(items[idx]); });
@@ -2410,7 +2258,7 @@ function EstimateForm({
                           {groups.map((grp) => {
                             const visibleIndices = grp.indices.filter((i) => hasQtyValue(items[i].qty));
                             if (visibleIndices.length === 0) return null;
-                            const displayName = grp.name.startsWith("\u200B") ? "" : grp.name;
+                            const displayName = grp.name;
                             let groupMat = 0;
                             let groupLabor = 0;
                             visibleIndices.forEach((idx) => {
@@ -2483,7 +2331,7 @@ function EstimateForm({
               {processOrder.map((name, idx) => (
                 <li key={name} className="flex items-center justify-between rounded border border-gray-200 bg-gray-50 px-3 py-2">
                   <span className="text-sm font-medium text-gray-800 truncate flex-1">
-                    {name.startsWith("\u200B") ? "(새 공정)" : name || "(이름 없음)"}
+                    {processGroups.find((group) => group.key === name)?.name || "(이름 없음)"}
                   </span>
                   <div className="flex items-center gap-1 ml-2">
                     <button
