@@ -8,6 +8,7 @@ import { compareImportantFirst } from "@/lib/importantSort";
 import { isVisibleInConstructionMenus } from "@/lib/constructionPhase";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { AutoSaveStatus } from "@/components/AutoSaveStatus";
+import { buildPhasesFromEstimate, extractPaidApprovalEntries } from "@/lib/settlementPhases";
 
 const SETTLEMENT_VAT_PREF_KEY = "settlement-vat-included";
 
@@ -66,6 +67,8 @@ type PhaseSubItem = {
   dateUsed: string;
   content: string;
   fromWorkLog?: boolean;
+  /** 결제 승인서에서 '결제 확인'한 항목 (승인서가 원본, 정산에는 저장하지 않음) */
+  fromApproval?: boolean;
 };
 
 type PhaseRow = {
@@ -123,12 +126,24 @@ function parseSignedInteger(raw: string): number {
 
 /** 직접 입력 하부항목 — 내용·날짜·금액이 모두 비었으면 저장 시 제외 */
 function isManualSubItemEmpty(s: PhaseSubItem): boolean {
-  if (s.fromWorkLog === true) return false;
+  if (s.fromWorkLog === true || s.fromApproval === true) return false;
   return (Number(s.amount) || 0) === 0 && !(s.dateUsed || "").trim() && !(s.content || "").trim();
 }
 
+/** 작업일지·결제 승인서에서 온 행은 정산 화면에서 수정/삭제하지 않는다 */
+function isLockedSub(s: PhaseSubItem): boolean {
+  return s.fromWorkLog === true || s.fromApproval === true;
+}
+
+function lockedSubTitle(s: PhaseSubItem, field: string): string | undefined {
+  if (s.fromWorkLog) return `작업일지 화면에서 ${field}을(를) 수정합니다.`;
+  if (s.fromApproval) return `결제 승인서 화면에서 ${field}을(를) 수정합니다.`;
+  return undefined;
+}
+
+/** 저장용: 빈 직접입력 행 제외 + 결제 승인서 출처 행 제외(승인서에서 다시 합쳐짐) */
 function stripEmptyManualSubItems(list: PhaseSubItem[]): PhaseSubItem[] {
-  return list.filter((s) => s.fromWorkLog === true || !isManualSubItemEmpty(s));
+  return list.filter((s) => s.fromApproval !== true && (s.fromWorkLog === true || !isManualSubItemEmpty(s)));
 }
 
 function formatDateYMD(dateStr: string | undefined): string {
@@ -158,37 +173,6 @@ function parseSettlementSummariesResponse(sumData: unknown): Record<string, numb
   return next;
 }
 
-function itemAmount(item: EstimateItem): number {
-  const q = Number(item.qty) || 0;
-  const mat = Number(item.materialUnitPrice ?? item.unitPrice ?? 0) || 0;
-  const labor = Number(item.laborUnitPrice ?? 0) || 0;
-  return q * (mat + labor);
-}
-
-/** 견적 항목에서 공정별 금액 계산 (processOrder 순서 유지) */
-function buildPhasesFromEstimate(estimate: Estimate): { phaseName: string; estimateAmount: number }[] {
-  const order = estimate.processOrder && estimate.processOrder.length > 0
-    ? estimate.processOrder.filter((n) => !String(n).startsWith("\u200B"))
-    : [];
-  const sumByGroup = new Map<string, number>();
-  (estimate.items || []).forEach((item) => {
-    const g = (item.processGroup ?? "").trim();
-    if (!g || String(g).startsWith("\u200B")) return;
-    const amt = itemAmount(item);
-    sumByGroup.set(g, (sumByGroup.get(g) ?? 0) + amt);
-  });
-  if (order.length > 0) {
-    return order.map((name) => ({
-      phaseName: name,
-      estimateAmount: sumByGroup.get(name) ?? 0,
-    }));
-  }
-  return Array.from(sumByGroup.entries()).map(([phaseName, estimateAmount]) => ({
-    phaseName,
-    estimateAmount,
-  }));
-}
-
 export default function SettlementPage() {
   const searchParams = useSearchParams();
   const [estimates, setEstimates] = useState<Estimate[]>([]);
@@ -204,6 +188,8 @@ export default function SettlementPage() {
   const [customerPaymentRows, setCustomerPaymentRows] = useState<CustomerPaymentRow[]>([{ item: "", date: "", amount: 0, memo: "" }]);
   /** 금액 입력 중 "-" 등 중간값을 보여 주기 위한 임시 문자열 */
   const [amountDrafts, setAmountDrafts] = useState<Record<string, string>>({});
+  /** 결제 승인서에서 확인했지만 이 견적의 공정에 맞는 행이 없어 합쳐지지 못한 항목 */
+  const [unmatchedApprovals, setUnmatchedApprovals] = useState<string[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [saveLoading, setSaveLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -369,8 +355,12 @@ export default function SettlementPage() {
       fetch(`/api/company/work-logs?estimateId=${selectedId}`, { credentials: "include" }).then(
         async (r) => (r.ok ? r.json().catch(() => []) : [])
       ),
+      /** 결제 승인서에서 '결제 확인'한 항목 → 공정별 하부항목으로 합침 (실패해도 정산은 그대로 열림) */
+      fetch(`/api/company/payment-approvals/${selectedId}`, { credentials: "include" }).then(
+        async (r) => (r.ok ? ((await r.json().catch(() => ({}))) as { data?: string }) : {})
+      ).catch(() => ({} as { data?: string })),
     ])
-      .then(([estData, setData, workLogs]) => {
+      .then(([estData, setData, workLogs, approvalRes]) => {
         if (requestId !== settlementDetailRequestId.current) return;
         if ((estData as { error?: string }).error) {
           setError((estData as { error: string }).error);
@@ -404,6 +394,23 @@ export default function SettlementPage() {
             }
           });
         });
+        const approvalSubItemsByPhase: Record<string, PhaseSubItem[]> = {};
+        const phaseNameSet = new Set(phasesWithAmount.map((p) => p.phaseName));
+        const unmatched: string[] = [];
+        extractPaidApprovalEntries((approvalRes as { data?: string })?.data).forEach((pe) => {
+          if (!phaseNameSet.has(pe.phase)) {
+            unmatched.push(`${pe.content} ${pe.amount.toLocaleString("ko-KR")}원 (공정: ${pe.phase})`);
+            return;
+          }
+          if (!approvalSubItemsByPhase[pe.phase]) approvalSubItemsByPhase[pe.phase] = [];
+          approvalSubItemsByPhase[pe.phase].push({
+            amount: pe.amount,
+            dateUsed: pe.date,
+            content: pe.content,
+            fromApproval: true,
+          });
+        });
+        setUnmatchedApprovals(unmatched);
         setSettledAt(
           typeof (setData as { settledAt?: string })?.settledAt === "string"
             ? (setData as { settledAt: string }).settledAt
@@ -433,6 +440,7 @@ export default function SettlementPage() {
             const workLogItems = workLogSubItemsByPhase[p.phaseName] ?? [];
             const workLogKeys = new Set(workLogItems.map((wl) => `${wl.amount}|${wl.dateUsed}|${wl.content}`));
             const mergedSub: PhaseSubItem[] = workLogItems.map((wl) => ({ ...wl, fromWorkLog: true }));
+            (approvalSubItemsByPhase[p.phaseName] ?? []).forEach((ap) => mergedSub.push({ ...ap }));
             (savedSub as PhaseSubItem[]).forEach((s) => {
               const key = `${s.amount}|${s.dateUsed}|${s.content}`;
               if (workLogKeys.has(key)) return;
@@ -440,8 +448,8 @@ export default function SettlementPage() {
               mergedSub.push(s);
             });
             let subItems = mergedSub;
-            /** 작업일지 행만 있으면 바로 입력할 수 있도록 빈 직접입력 행 1줄 */
-            if (subItems.length > 0 && subItems.every((s) => s.fromWorkLog === true)) {
+            /** 작업일지·결제승인 행만 있으면 바로 입력할 수 있도록 빈 직접입력 행 1줄 */
+            if (subItems.length > 0 && subItems.every((s) => s.fromWorkLog === true || s.fromApproval === true)) {
               subItems = [...subItems, { amount: 0, dateUsed: "", content: "" }];
             }
             const usedAmount = subItems.reduce((sum, s) => sum + (Number(s.amount) || 0), 0) || (saved != null ? Number((saved as { amount?: number }).amount) || 0 : 0);
@@ -469,6 +477,7 @@ export default function SettlementPage() {
 
   useEffect(() => {
     setAmountDrafts({});
+    setUnmatchedApprovals([]);
     if (selectedId == null) {
       setEstimate(null);
       setPhaseRows([]);
@@ -690,6 +699,19 @@ export default function SettlementPage() {
       {error && (
         <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
           {error}
+        </div>
+      )}
+      {selectedId != null && unmatchedApprovals.length > 0 && (
+        <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 no-print">
+          <p className="font-medium">결제 승인서에서 확인한 항목 중 정산 공정에 합쳐지지 못한 것이 있습니다.</p>
+          <p className="mt-1 text-xs text-amber-800">
+            견적의 공정 이름이 바뀌었거나 견적 금액이 0원인 공정입니다. 결제 승인서에서 공정을 다시 선택해 주세요.
+          </p>
+          <ul className="mt-1 list-disc pl-5 text-xs">
+            {unmatchedApprovals.map((t, idx) => (
+              <li key={idx}>{t}</li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -1046,6 +1068,10 @@ export default function SettlementPage() {
                                         <span className="inline-flex items-center rounded bg-blue-100 px-1.5 py-0.5 text-xs font-medium text-blue-800">
                                           작업일지
                                         </span>
+                                      ) : sub.fromApproval ? (
+                                        <span className="inline-flex items-center rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-medium text-emerald-800">
+                                          결제승인
+                                        </span>
                                       ) : (
                                         <span className="inline-flex items-center rounded bg-zinc-100 px-1.5 py-0.5 text-xs font-medium text-zinc-700">
                                           직접입력
@@ -1057,7 +1083,7 @@ export default function SettlementPage() {
                                       <input
                                         type="text"
                                         inputMode="decimal"
-                                        readOnly={!!sub.fromWorkLog}
+                                        readOnly={isLockedSub(sub)}
                                         value={
                                           Object.prototype.hasOwnProperty.call(amountDrafts, `phase-${i}-${origIndex}`)
                                             ? amountDrafts[`phase-${i}-${origIndex}`]
@@ -1080,45 +1106,51 @@ export default function SettlementPage() {
                                           });
                                         }}
                                         placeholder="0"
-                                        title={sub.fromWorkLog ? "작업일지 화면에서 금액을 수정합니다." : undefined}
+                                        title={lockedSubTitle(sub, "금액")}
                                         className={`w-full rounded border px-2 py-1.5 text-right ${
-                                          sub.fromWorkLog ? "border-gray-200 bg-gray-50 text-gray-700 cursor-default" : "border-gray-200"
+                                          isLockedSub(sub) ? "border-gray-200 bg-gray-50 text-gray-700 cursor-default" : "border-gray-200"
                                         }`}
                                       />
                                     </td>
                                     <td className="py-1.5 pr-2 align-top">
                                       <input
                                         type="date"
-                                        readOnly={!!sub.fromWorkLog}
+                                        readOnly={isLockedSub(sub)}
                                         value={sub.dateUsed}
                                         onChange={(e) => setPhaseSubItem(i, origIndex, "dateUsed", e.target.value.slice(0, 10))}
-                                        title={sub.fromWorkLog ? "작업일지 화면에서 날짜를 수정합니다." : undefined}
+                                        title={lockedSubTitle(sub, "날짜")}
                                         className={`w-full rounded border px-2 py-1.5 ${
-                                          sub.fromWorkLog ? "border-gray-200 bg-gray-50 cursor-default" : "border-gray-200"
+                                          isLockedSub(sub) ? "border-gray-200 bg-gray-50 cursor-default" : "border-gray-200"
                                         }`}
                                       />
                                     </td>
                                     <td className="py-1.5 px-2 align-top min-w-0">
                                       <input
                                         type="text"
-                                        readOnly={!!sub.fromWorkLog}
+                                        readOnly={isLockedSub(sub)}
                                         value={sub.content}
                                         onChange={(e) => setPhaseSubItem(i, origIndex, "content", e.target.value)}
                                         placeholder="내용"
-                                        title={sub.fromWorkLog ? "작업일지 화면에서 내용을 수정합니다." : undefined}
+                                        title={lockedSubTitle(sub, "내용")}
                                         className={`w-full rounded border px-2 py-1.5 ${
-                                          sub.fromWorkLog ? "border-gray-200 bg-gray-50 cursor-default" : "border-gray-200"
+                                          isLockedSub(sub) ? "border-gray-200 bg-gray-50 cursor-default" : "border-gray-200"
                                         }`}
                                       />
                                     </td>
                                     <td className="py-1.5 pr-3 align-top text-center whitespace-nowrap no-print">
                                       <button
                                         type="button"
-                                        disabled={!!sub.fromWorkLog}
+                                        disabled={isLockedSub(sub)}
                                         onClick={() => removePhaseSubItem(i, origIndex)}
-                                        title={sub.fromWorkLog ? "작업일지에서 해당 지출을 삭제하면 여기서도 빠집니다." : undefined}
-                                        className={`text-xs font-medium no-print ${
+                                        title={
                                           sub.fromWorkLog
+                                            ? "작업일지에서 해당 지출을 삭제하면 여기서도 빠집니다."
+                                            : sub.fromApproval
+                                              ? "결제 승인서에서 '확인 취소'하면 여기서도 빠집니다."
+                                              : undefined
+                                        }
+                                        className={`text-xs font-medium no-print ${
+                                          isLockedSub(sub)
                                             ? "cursor-not-allowed text-gray-400"
                                             : "text-red-600 hover:text-red-700"
                                         }`}

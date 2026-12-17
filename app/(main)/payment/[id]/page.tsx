@@ -4,7 +4,18 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, CreditCard, Eye, GripVertical, Plus, Printer, Save, Trash2, X } from "lucide-react";
+import { ArrowLeft, Check, CreditCard, Eye, GripVertical, Plus, Printer, Save, Trash2, X } from "lucide-react";
+import { settlementPhaseNames, type SettlementEstimateItem } from "@/lib/settlementPhases";
+
+/** 오늘 날짜(YYYY-MM-DD, 한국 시간) */
+function todaySeoulDateKey(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Seoul",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
 
 const PAYMENT_ENTRY_DND_MIME = "application/x-payment-approval-entry";
 
@@ -39,6 +50,8 @@ type Estimate = {
   title?: string;
   displayTitle?: string;
   estimateDate?: string;
+  items?: SettlementEstimateItem[];
+  processOrder?: string[];
 };
 
 type SettlementApiItem = {
@@ -73,6 +86,14 @@ type ApprovalEntry = {
   /** 선택한 인부의 계좌 (또는 직접 표시용) */
   account: string;
   amount: number;
+  /** 정산에 넣을 공정(견적의 공정 이름) */
+  phase: string;
+  /** 결제 확인 완료 → 정산의 해당 공정 하부항목으로 등록됨 */
+  paid: boolean;
+  /** 결제 확인한 날짜(YYYY-MM-DD) */
+  paidAt: string;
+  /** 인건비 제출 건에서 자동으로 들어온 항목의 id (서버가 중복 방지에 사용 — 저장 시 그대로 유지) */
+  laborPayRequestId?: number;
 };
 
 type ApprovalDateSection = {
@@ -91,6 +112,10 @@ type ApprovalStoredPayload = {
       workerId?: unknown;
       account?: unknown;
       amount?: unknown;
+      phase?: unknown;
+      paid?: unknown;
+      paidAt?: unknown;
+      laborPayRequestId?: unknown;
     }[];
   }[];
 };
@@ -128,7 +153,31 @@ function newClientId(): string {
 }
 
 function createEmptyEntry(): ApprovalEntry {
-  return { id: newClientId(), item: "", memo: "", workerId: "", account: "", amount: 0 };
+  return {
+    id: newClientId(),
+    item: "",
+    memo: "",
+    workerId: "",
+    account: "",
+    amount: 0,
+    phase: "",
+    paid: false,
+    paidAt: "",
+  };
+}
+
+function parseLaborPayRequestId(raw: unknown): number | undefined {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined;
+}
+
+function parsePaidFields(entry: { phase?: unknown; paid?: unknown; paidAt?: unknown } | null | undefined) {
+  const paidAt = typeof entry?.paidAt === "string" ? entry.paidAt.trim().slice(0, 10) : "";
+  return {
+    phase: typeof entry?.phase === "string" ? entry.phase.trim() : "",
+    paid: entry?.paid === true,
+    paidAt: /^\d{4}-\d{2}-\d{2}$/.test(paidAt) ? paidAt : "",
+  };
 }
 
 function parseWorkerId(raw: unknown): string {
@@ -167,6 +216,8 @@ function parseApprovalSections(raw: unknown): ApprovalDateSection[] | null {
               workerId: parseWorkerId(entry?.workerId),
               account: parseAccount(entry?.account),
               amount: Number(entry?.amount) || 0,
+              ...parsePaidFields(entry),
+              laborPayRequestId: parseLaborPayRequestId(entry?.laborPayRequestId),
             }))
           : [],
       }));
@@ -198,6 +249,9 @@ function parseApprovalSections(raw: unknown): ApprovalDateSection[] | null {
           workerId: parseWorkerId(r?.workerId),
           account: parseAccount(r?.account),
           amount: Number(r?.amount) || 0,
+          phase: "",
+          paid: false,
+          paidAt: "",
         };
         const list = byDate.get(key);
         if (list) list.push(entry);
@@ -432,7 +486,12 @@ export default function PaymentDetailPage() {
   }, []);
 
   const setEntry = useCallback(
-    (sectionId: string, entryId: string, key: keyof Omit<ApprovalEntry, "id">, value: string | number) => {
+    (
+      sectionId: string,
+      entryId: string,
+      key: "item" | "memo" | "account" | "amount" | "phase",
+      value: string | number
+    ) => {
       setSections((prev) =>
         prev.map((section) => {
           if (section.id !== sectionId) return section;
@@ -528,23 +587,94 @@ export default function PaymentDetailPage() {
     [moveEntry]
   );
 
+  /** 정산에 등록할 수 있는 공정 목록 (정산 화면에 행이 생기는 공정과 동일) */
+  const phaseOptions = useMemo(() => (estimate ? settlementPhaseNames(estimate) : []), [estimate]);
+
+  const buildApprovalJson = useCallback(
+    (target: ApprovalDateSection[]) =>
+      JSON.stringify({
+        schema: "approval_v1",
+        sections: target.map((section) => ({
+          date: toDateKey(section.date) || section.date.trim(),
+          entries: section.entries.map((entry) => ({
+            item: entry.item?.trim() || "",
+            memo: entry.memo?.trim() || "",
+            workerId: entry.workerId?.trim() || "",
+            account: entry.account?.trim() || "",
+            amount: Number(entry.amount) || 0,
+            ...(entry.phase ? { phase: entry.phase } : {}),
+            ...(entry.paid ? { paid: true, paidAt: entry.paidAt || todaySeoulDateKey() } : {}),
+            ...(entry.laborPayRequestId != null ? { laborPayRequestId: entry.laborPayRequestId } : {}),
+          })),
+        })),
+      }),
+    []
+  );
+
+  /** 항목별 '결제 확인' / '확인 취소' — 승인서만 저장하고(정산은 열 때 승인서에서 합쳐짐) 화면은 그대로 둔다 */
+  const [notice, setNotice] = useState<string | null>(null);
+  const setEntryPaid = useCallback(
+    async (sectionId: string, entryId: string, paid: boolean) => {
+      if (!Number.isFinite(estimateId) || estimateId <= 0) return;
+      const section = sections.find((s) => s.id === sectionId);
+      const entry = section?.entries.find((e) => e.id === entryId);
+      if (!section || !entry) return;
+
+      if (paid) {
+        if (!(Number(entry.amount) > 0)) {
+          setError("결제 확인 전에 금액을 입력해 주세요.");
+          return;
+        }
+        if (!entry.phase.trim()) {
+          setError("정산에 등록할 공정을 먼저 선택해 주세요.");
+          return;
+        }
+      }
+
+      const nextSections = sections.map((s) =>
+        s.id !== sectionId
+          ? s
+          : {
+              ...s,
+              entries: s.entries.map((e) =>
+                e.id !== entryId ? e : { ...e, paid, paidAt: paid ? todaySeoulDateKey() : "" }
+              ),
+            }
+      );
+
+      setSaving(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const res = await fetch(`/api/company/payment-approvals/${estimateId}`, {
+          method: "PUT",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ data: buildApprovalJson(nextSections) }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error((data as { error?: string }).error || "저장에 실패했습니다.");
+        setSections(nextSections);
+        setNotice(
+          paid
+            ? `정산의 '${entry.phase}' 공정에 ${formatNumber(Number(entry.amount) || 0)}원이 등록되었습니다.`
+            : "결제 확인을 취소했습니다. 정산에서도 빠집니다."
+        );
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "저장에 실패했습니다.");
+      } finally {
+        setSaving(false);
+      }
+    },
+    [estimateId, sections, buildApprovalJson]
+  );
+
   const handleSave = useCallback(() => {
     if (!Number.isFinite(estimateId) || estimateId <= 0) return;
     setSaving(true);
     setError(null);
-    const approvalJson = JSON.stringify({
-      schema: "approval_v1",
-      sections: sections.map((section) => ({
-        date: toDateKey(section.date) || section.date.trim(),
-        entries: section.entries.map((entry) => ({
-          item: entry.item?.trim() || "",
-          memo: entry.memo?.trim() || "",
-          workerId: entry.workerId?.trim() || "",
-          account: entry.account?.trim() || "",
-          amount: Number(entry.amount) || 0,
-        })),
-      })),
-    });
+    setNotice(null);
+    const approvalJson = buildApprovalJson(sections);
     const settlementBody = JSON.stringify({
       items: settlementItems,
       settledAt: settledAt?.trim() || null,
@@ -574,7 +704,7 @@ export default function PaymentDetailPage() {
       })
       .catch((e) => setError(e instanceof Error ? e.message : "저장에 실패했습니다."))
       .finally(() => setSaving(false));
-  }, [estimateId, sections, settlementItems, settledAt, load]);
+  }, [estimateId, sections, settlementItems, settledAt, load, buildApprovalJson]);
 
   if (loading) {
     return (
@@ -617,6 +747,9 @@ export default function PaymentDetailPage() {
       {loadWarning && !error && (
         <div className="rounded-lg border border-amber-300 bg-amber-50/80 px-4 py-3 text-sm text-amber-900">{loadWarning}</div>
       )}
+      {notice && !error && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -653,6 +786,7 @@ export default function PaymentDetailPage() {
         결제 나가기 전 승인용 서류를 작성합니다. 자재리스트처럼 날짜를 큰 항목으로 두고 하위에 항목/비고/계좌/금액을 입력하세요.
         계좌는 현장 인부 DB에서 이름을 고르면 해당 인부 계좌가 표시됩니다.
         같은 날짜 안에서 항목 왼쪽 ⋮⋮ 를 끌면 순서를 바꿀 수 있습니다. 변경 후 저장하면 반영됩니다.
+        결제를 마친 항목은 오른쪽에서 <strong>공정을 고르고 [결제 확인]</strong>을 누르면 정산의 해당 공정에 바로 등록됩니다.
       </p>
 
       <div className="flex flex-col gap-5">
@@ -677,7 +811,7 @@ export default function PaymentDetailPage() {
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[920px] text-left text-sm [&_th]:whitespace-nowrap">
+              <table className="w-full min-w-[1120px] text-left text-sm [&_th]:whitespace-nowrap">
                 <thead className="border-b border-gray-200 bg-gray-100 text-gray-700">
                   <tr>
                     <th className="w-10 p-2 sm:p-3" title="끌어서 항목 순서 변경" />
@@ -685,6 +819,7 @@ export default function PaymentDetailPage() {
                     <th className="p-2 sm:p-3 font-semibold">비고</th>
                     <th className="min-w-[200px] p-2 sm:p-3 font-semibold">계좌</th>
                     <th className="p-2 sm:p-3 text-right font-semibold">금액</th>
+                    <th className="min-w-[190px] p-2 sm:p-3 font-semibold">정산 등록</th>
                     <th className="p-2 sm:p-3 w-12" />
                   </tr>
                 </thead>
@@ -697,7 +832,7 @@ export default function PaymentDetailPage() {
                     return (
                     <tr
                       key={entry.id}
-                      className={`${isDragging ? "opacity-50" : ""} ${
+                      className={`${entry.paid ? "bg-emerald-50/60" : ""} ${isDragging ? "opacity-50" : ""} ${
                         isDragOver
                           ? dragOverEntry?.before
                             ? "border-t-2 border-t-blue-500"
@@ -757,7 +892,9 @@ export default function PaymentDetailPage() {
                           type="text"
                           value={entry.item}
                           onChange={(e) => setEntry(section.id, entry.id, "item", e.target.value)}
-                          className="w-full rounded border border-gray-300 px-2 py-1.5"
+                          readOnly={entry.paid}
+                          title={entry.paid ? "결제 확인된 항목입니다. 수정하려면 '확인 취소'를 먼저 누르세요." : undefined}
+                          className={`w-full rounded border border-gray-300 px-2 py-1.5 ${entry.paid ? "bg-gray-50 text-gray-700" : ""}`}
                           placeholder="예: 타일 선결제, 조명 자재 결제"
                         />
                       </td>
@@ -766,7 +903,8 @@ export default function PaymentDetailPage() {
                           type="text"
                           value={entry.memo}
                           onChange={(e) => setEntry(section.id, entry.id, "memo", e.target.value)}
-                          className="w-full rounded border border-gray-300 px-2 py-1.5"
+                          readOnly={entry.paid}
+                          className={`w-full rounded border border-gray-300 px-2 py-1.5 ${entry.paid ? "bg-gray-50 text-gray-700" : ""}`}
                           placeholder="비고"
                         />
                       </td>
@@ -775,7 +913,8 @@ export default function PaymentDetailPage() {
                           <select
                             value={entry.workerId}
                             onChange={(e) => setEntryWorker(section.id, entry.id, e.target.value)}
-                            className="w-full rounded border border-gray-300 bg-white px-2 py-1.5 text-sm"
+                            disabled={entry.paid}
+                            className="w-full rounded border border-gray-300 bg-white px-2 py-1.5 text-sm disabled:bg-gray-50"
                             aria-label="현장 인부 선택"
                           >
                             <option value="">인부 선택</option>
@@ -795,7 +934,7 @@ export default function PaymentDetailPage() {
                             onChange={(e) => setEntry(section.id, entry.id, "account", e.target.value)}
                             className="w-full rounded border border-gray-300 px-2 py-1.5 text-xs text-gray-700"
                             placeholder={workers.length === 0 ? "인부 DB에 등록된 계좌 없음" : "계좌 (인부 선택 시 자동)"}
-                            readOnly={Boolean(entry.workerId)}
+                            readOnly={Boolean(entry.workerId) || entry.paid}
                             title={
                               entry.workerId
                                 ? "현장 인부 DB 계좌입니다. 다른 인부를 선택하거나 선택을 해제하면 변경됩니다."
@@ -809,16 +948,70 @@ export default function PaymentDetailPage() {
                           type="number"
                           value={entry.amount}
                           onChange={(e) => setEntry(section.id, entry.id, "amount", Number(e.target.value) || 0)}
-                          className="w-full rounded border border-gray-300 px-2 py-1.5 text-right"
+                          readOnly={entry.paid}
+                          className={`w-full rounded border border-gray-300 px-2 py-1.5 text-right ${entry.paid ? "bg-gray-50 text-gray-700" : ""}`}
                           min={0}
                         />
+                      </td>
+                      <td className="p-2 sm:p-3 align-middle">
+                        <div className="flex min-w-[170px] flex-col gap-1">
+                          <select
+                            value={entry.phase}
+                            onChange={(e) => setEntry(section.id, entry.id, "phase", e.target.value)}
+                            disabled={entry.paid}
+                            className="w-full rounded border border-gray-300 bg-white px-2 py-1.5 text-sm disabled:bg-gray-50"
+                            aria-label="정산에 등록할 공정 선택"
+                          >
+                            <option value="">공정 선택</option>
+                            {entry.phase && !phaseOptions.includes(entry.phase) && (
+                              <option value={entry.phase}>{entry.phase} (견적에 없음)</option>
+                            )}
+                            {phaseOptions.map((name) => (
+                              <option key={name} value={name}>
+                                {name}
+                              </option>
+                            ))}
+                          </select>
+                          {entry.paid ? (
+                            <div className="flex items-center gap-1">
+                              <span
+                                className="inline-flex flex-1 items-center justify-center gap-1 rounded bg-emerald-100 px-2 py-1.5 text-xs font-semibold text-emerald-800"
+                                title={`정산에 등록됨${entry.paidAt ? ` (${entry.paidAt})` : ""}`}
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                정산 등록됨{entry.paidAt ? ` ${entry.paidAt.slice(5)}` : ""}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => setEntryPaid(section.id, entry.id, false)}
+                                className="rounded border border-gray-300 bg-white px-2 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                title="정산에서 이 항목을 빼고 다시 수정할 수 있게 합니다."
+                              >
+                                확인 취소
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => setEntryPaid(section.id, entry.id, true)}
+                              className="inline-flex items-center justify-center gap-1 rounded bg-emerald-600 px-2 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                              title="결제를 마쳤으면 눌러 주세요. 선택한 공정의 정산에 이 금액이 등록됩니다."
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              결제 확인
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="p-2 sm:p-3 text-center">
                         <button
                           type="button"
                           onClick={() => removeEntry(section.id, entry.id)}
-                          className="rounded p-1.5 text-gray-400 hover:bg-red-50 hover:text-red-600"
-                          title="행 삭제"
+                          disabled={entry.paid}
+                          className="rounded p-1.5 text-gray-400 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-gray-400"
+                          title={entry.paid ? "결제 확인된 항목은 '확인 취소' 후 삭제할 수 있습니다." : "행 삭제"}
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
