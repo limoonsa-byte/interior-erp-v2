@@ -621,8 +621,9 @@ export default function SettlementPage() {
     const subSum = (r.subItems || []).reduce((a, x) => a + (Number(x.amount) || 0), 0);
     return s + (r.subItems?.length ? subSum : r.usedAmount);
   }, 0);
-  const remainingAmount = Math.max(0, displaySettlementTotal - totalUsed);
-  const remainingPercent = displaySettlementTotal > 0 ? (remainingAmount / displaySettlementTotal) * 100 : 0;
+  /** 공사 남은금액 = 고객에게 받은 금액 − 실제 쓴 금액 (합계금액과 무관) */
+  const remainingAmount = totalReceived - totalUsed;
+  const remainingPercent = totalReceived > 0 ? (remainingAmount / totalReceived) * 100 : 0;
 
   const handlePrint = useCallback(() => {
     const prevTitle = document.title;
@@ -1205,12 +1206,12 @@ export default function SettlementPage() {
                     <td className="p-3 border-b border-gray-300" />
                   </tr>
                   <tr className="bg-amber-100 border-b border-gray-300">
-                    <td className="p-3 border-r border-gray-300 whitespace-nowrap">공사 남은금액 (뺀금액)</td>
+                    <td className="p-3 border-r border-gray-300 whitespace-nowrap">공사 남은금액 (받은금액−쓴금액)</td>
                     <td className="p-3 text-right tabular-nums font-semibold text-gray-900 border-r border-gray-300">
                       {formatNum(remainingAmount)}원
                     </td>
                     <td className="p-3 text-right tabular-nums font-semibold text-gray-900 border-r border-gray-300">
-                      {displaySettlementTotal > 0 ? `${remainingPercent.toFixed(1)}%` : "-"}
+                      {totalReceived > 0 ? `${remainingPercent.toFixed(1)}%` : "-"}
                     </td>
                     <td className="p-3" />
                   </tr>
@@ -1438,11 +1439,11 @@ export default function SettlementPage() {
                   <td className="text-right tabular-nums">{formatNum(totalUsed)}원</td>
                 </tr>
                 <tr className="settlement-print-row-remaining">
-                  <td className="font-semibold">정산금액 (총금액-지출금액)</td>
+                  <td className="font-semibold">공사 남은금액 (받은금액−쓴금액)</td>
                   <td className="text-right tabular-nums font-semibold">
                     {formatNum(remainingAmount)}원
-                    {displaySettlementTotal > 0 && (
-                      <span className="ml-1">(이윤률 {remainingPercent.toFixed(1)}%)</span>
+                    {totalReceived > 0 && (
+                      <span className="ml-1">({remainingPercent.toFixed(1)}%)</span>
                     )}
                   </td>
                 </tr>
