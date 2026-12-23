@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>오로 ERP · 견적 검토</title>
+<style>
+*{box-sizing:border-box}body{max-width:660px;margin:0 auto;padding:24px 18px;color:#13273f;background:#f6f8fc;font:16px/1.6 system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere}h1{font-size:24px;margin:8px 0 12px}small{color:#446485;letter-spacing:.05em}input,button{font:inherit;min-height:48px;border:1px solid #c8d3e0;border-radius:9px;padding:9px 14px;background:white;color:inherit;max-width:100%;margin:4px 0}button{cursor:pointer;font-weight:bold}#confirm,#load{background:#1453ab;color:white}button:disabled{opacity:.5;cursor:wait}article{background:white;border:1px solid #dce4ed;border-radius:10px;padding:12px;margin-bottom:9px}p{margin:6px 0 15px}article p{margin:4px 0;color:#425977}#buttons{position:sticky;bottom:0;padding:8px 0;background:#f6f8fc}#notice{color:#7a4600}
+</style></head><body>
+<small>ORO ERP &nbsp; / &nbsp; 견적 연동</small>
+<h1 id="heading">연결 확인 중</h1>
+<p role="status" id="status">오로 AI 사무실에서 연 창인지 확인합니다.</p>
+<div id="lookup" hidden><label for="estimate">ERP 견적번호</label><br>
+<input id="estimate" inputmode="numeric" maxlength="10" placeholder="숫자만 입력" autocomplete="off">
+<button id="load">이 견적만 조회</button></div>
+<p id="notice"></p>
+<div id="preview"></div>
+<div id="buttons"><button id="confirm" hidden></button> <button id="csv" hidden>ERP용 품목 CSV 받기</button> <button id="cancel">닫기</button></div>
+<script>
+'use strict';
+(() => {
+ const ERP='https://interior-erp-v2.vercel.app', OFFICE='https://oro-ai-office-36.limusqchi.chatgpt.site', channel='oro.erp.2';
+ const get=id=>document.getElementById(id), opener=window.opener, nonce=location.hash.slice(1);
+ const notice=get('notice'),status=get('status'),preview=get('preview'),confirm=get('confirm'),load=get('load'),csv=get('csv'),lookup=get('lookup'),heading=get('heading');
+ get('cancel').onclick=()=>window.close();
+ if(location.origin!==ERP||window.top!==window||!opener||!(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(nonce))){
+  heading.textContent='연결되지 않았습니다';status.textContent='ERP에 로그인하고 오로 AI 사무실에서 다시 열어 주세요.';return;
+ }
+ history.replaceState(null,'',location.pathname);
+ let mode='',data=null,closed=false,sequence=0,company=0;
+ const send=(type,payload)=>opener.postMessage({channel,nonce,type,...(payload?{payload}:{})},OFFICE);
+ const assert=ok=>{if(!ok) throw Error('Invalid estimate')};
+ const loginFailure=()=>{
+  if(closed)return;
+  invalidate();finish('login');heading.textContent='회사 로그인 확인 필요';
+  status.textContent='회사와 담당자 로그인을 확인하고 오로 AI 사무실에서 다시 열어 주세요.';
+ };
+ async function query(path=''){
+  const res=await fetch('/api/office-bridge'+path,{method:'GET',headers:{'X-ORO-Bridge':'1'},credentials:'same-origin',cache:'no-store',redirect:'error',mode:'same-origin',signal:AbortSignal.timeout(15000)});
+  if(res.status===401||res.status===403)loginFailure();
+  assert(res.ok);
+  return res.json();
+ }
+ async function membership(){
+  const result=await query();
+  assert(result.ok===true&&Number.isInteger(result.company)&&result.company>0&&result.company<=2147483647);
+  return result.company;
+ }
+ const text=(s,required=false)=>{
+  if(s==null)s='';
+  assert(typeof s==='string'&&s.length<=300&&!/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(s));
+  assert(!required||s.trim().length);return s.trim();
+ };
+ const num=(v,qty=false,optional=false)=>{
+  if(optional&&(v==null||v===''))return '';
+  assert((typeof v==='number'||typeof v==='string')&&/^\d{1,16}(\.\d{1,6})?$/.test(String(v)));
+  const n=Number(v);assert(qty?n<=100000000:Number.isSafeInteger(n));return n;
+ };
+ const money=n=>n===''?'미입력':n.toLocaleString('ko-KR')+'원';
+ const items=x=>{assert(Array.isArray(x)&&x.length>0&&x.length<=300);return x};
+ function sanitize(x,id){
+  assert(String(x.id)===id);
+  return {title:'ERP 견적 #'+id,items:items(x.items).map(r=>({
+   processGroup:text(r.processGroup),category:text(r.category,true),spec:text(r.spec),unit:text(r.unit),
+   qty:num(r.qty,true,true), materialUnitPrice:num(r.materialUnitPrice??r.unitPrice,false,true),laborUnitPrice:num(r.laborUnitPrice,false,true)
+  }))};
+ }
+ function draft(x){
+  const site=text(x.site,true),version=num(x.version),vat=x.vat,total=num(x.total);
+  const contractRef=x.contractRef;
+  assert(/^ORO-[0-9A-F]{8}$/.test(site)&&typeof contractRef==='string'&&/^[0-9A-F]{12}$/.test(contractRef));
+  assert(version>0&&(vat==='extra'||vat==='included'));
+  let subtotal=0;
+  const rows=items(x.items).map(r=>{
+   const qty=num(r.qty,true),price=num(r.price),labor=num(r.labor??0),misc=num(r.misc??0),freight=num(r.freight??0);
+   assert(qty>0);
+   const line=Number((BigInt(Math.round(qty*1e6))*BigInt(price)+500000n)/1000000n)+labor+misc+freight;
+   subtotal+=line;assert(Number.isSafeInteger(subtotal));
+   return {trade:text(r.trade,true),name:text(r.name,true),spec:text(r.spec),unit:text(r.unit,true),qty,price,labor,misc,freight,line};
+  });
+  const gross=subtotal+(vat==='extra'?Number((BigInt(subtotal)+5n)/10n):0);
+  assert(Number.isSafeInteger(gross)&&gross===total);return {site,contractRef,version,vat,total,items:rows};
+ }
+ function show(){
+  preview.replaceChildren();
+  const push=mode==='push';
+  status.textContent=push?data.site+' · 계약 '+data.contractRef+' · '+data.version+'안 · '+money(data.total)+' (부가세 '+(data.vat==='extra'?'별도 가산':'포함')+')':data.title+' · '+data.items.length+'개 품목';
+  data.items.forEach((r,i)=>{
+   const block=document.createElement('article'),title=document.createElement('b'),spec=document.createElement('p'),cost=document.createElement('div');
+   title.textContent=(i+1)+'. '+(push?r.trade+' · '+r.name:[r.processGroup,r.category].filter(Boolean).join(' · '));
+   spec.textContent=[r.spec,(r.qty===''?'수량 미입력':r.qty)+' '+r.unit].filter(Boolean).join(' / ');
+   cost.textContent=push?'재료 단가 '+money(r.price)+' · 인건비 '+money(r.labor)+' · 잡자재 '+money(r.misc)+' · 운반비 '+money(r.freight)+' · 소계 '+money(r.line):'재료 단가 '+money(r.materialUnitPrice)+' · 노무 단가 '+money(r.laborUnitPrice);
+   block.append(title,spec,cost);preview.append(block);
+  });
+  notice.textContent=push?'여기서 열어도 ERP 장부에는 저장되지 않습니다. 창을 닫으면 초안이 사라집니다.':'위 품목만 전달합니다. 공정명·품목·규격에 개인정보나 다른 현장 정보가 있으면 전달하지 마세요.';
+  confirm.textContent=push?'미저장 초안으로 열기':'이 견적의 품목을 사무실로 전달';confirm.hidden=false;
+ }
+ function invalidate(){sequence++;data=null;confirm.hidden=true;confirm.disabled=false;preview.replaceChildren();notice.textContent='';load.disabled=false}
+ get('estimate').oninput=()=>{invalidate();status.textContent='전달할 견적을 조회하세요.'};
+ load.onclick=async()=>{
+  if(closed||mode!=='pull'||load.disabled)return;
+  invalidate();
+  const id=get('estimate').value.trim(),seq=sequence;
+  if(!/^[1-9]\d{0,9}$/.test(id)||Number(id)>2147483647){status.textContent='견적번호를 숫자로 입력하세요.';return}
+  load.disabled=true;status.textContent='견적을 조회하고 있습니다.';
+  try{
+   const x=await query('?id='+id+'&company='+company);if(closed||seq!==sequence)return;
+   data=sanitize(x,id);show();
+  }catch{if(!closed&&seq===sequence)status.textContent='조회할 수 없습니다. ERP 로그인·회사 권한·견적번호와 품목 수(1~300개), 단가·수량을 확인하세요.'}
+  finally{if(seq===sequence)load.disabled=false}
+ };
+ function csvBody(){
+  const rows=[['no','품목','규격','단위','수량','재료비단가','노무비단가','비고','행구분']];
+  let group='',i=0;
+  for(const r of data.items){
+   if(group!==r.trade){group=r.trade;rows.push([group,'#','','','','','','','공정'])}
+   rows.push([++i,r.name,r.spec,r.unit,r.qty,r.price,0,'','항목']);
+   for(const [label,n,labor] of [['인건비',r.labor,true],['잡자재',r.misc,false],['운반비',r.freight,false]]){
+    if(n)rows.push([++i,r.name+' '+label,'','식',1,labor?0:n,labor?n:0,'','항목']);
+   }
+  }
+  const quote=v=>{let s=String(v);if(/^[=+\-@＝＋－＠]/.test(s)||s==='#'||s.toLowerCase()==='no'||s==='품목')s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};
+  return '\uFEFF'+rows.map(row=>row.map((v,index)=>row===rows[0]||index===1&&row[8]==='공정'?v:quote(v)).join(',')).join('\r\n');
+ }
+ csv.onclick=()=>{
+  if(mode!=='push'||!closed||csv.hidden||!data)return;
+  const link=document.createElement('a'),url=URL.createObjectURL(new Blob([csvBody()],{type:'text/csv;charset=utf-8'}));
+  link.href=url;link.download=data.site+'-계약-'+data.contractRef+'-견적-'+data.version+'안.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+ };
+ function finish(type){
+  if(closed)return;closed=true;clearTimeout(timer);window.removeEventListener('message',receive);confirm.hidden=true;lookup.hidden=true;
+  if(!opener.closed)send(type,type==='result'?data:null);
+ }
+ get('cancel').onclick=()=>{finish('cancel');window.close()};
+ confirm.onclick=async()=>{
+  if(closed||!data||confirm.hidden||confirm.disabled)return;
+  const seq=sequence;
+  confirm.disabled=true;
+  try{assert(await membership()===company)}
+  catch{if(!closed&&seq===sequence)loginFailure();return}
+  if(closed||seq!==sequence||!data)return;
+  if(opener.closed){finish('cancel');invalidate();status.textContent='사무실 창이 닫혔습니다. 다시 연결해 주세요.';return}
+  if(mode==='pull'){
+   finish('result');invalidate();status.textContent='사무실로 품목을 보냈습니다. 사무실에서 수신 결과를 확인하세요.';
+  }else{
+   finish('received');heading.textContent='ERP 견적 초안 · 미저장';csv.hidden=false;
+   notice.textContent='파일에는 품목만 담깁니다. ERP에서 새 견적으로 불러오면 자동 저장될 수 있습니다. 관리비·이윤·부가세·절삭 기준을 확인하고 총액을 대조하세요.';
+  }
+ };
+ function receive(e){
+  const m=e.data;if(!company||closed||mode||e.source!==opener||e.origin!==OFFICE||m?.channel!==channel||m.nonce!==nonce||!['push','pull'].includes(m.type))return;
+  mode=m.type;window.removeEventListener('message',receive);
+  if(mode==='pull'){heading.textContent='견적 한 건 조회';lookup.hidden=false;status.textContent='회사 번호 '+company+' · 전달할 견적번호를 입력하세요.'}
+  else{
+   heading.textContent='사무실 견적 미리보기';
+   try{data=draft(m.payload);show()}catch{status.textContent='필수 항목, 단가, 수량 또는 합계가 맞지 않아 중지했습니다.';finish('cancel')}
+  }
+ }
+ const timer=setTimeout(()=>{finish('cancel');invalidate();status.textContent='연결 시간이 지났습니다. 사무실에서 다시 열어 주세요.'},300000);
+ membership().then(current=>{
+  if(closed||opener.closed)return;
+  company=current;
+  window.addEventListener('message',receive);
+  send('ready',{company});
+ }).catch(loginFailure);
+})();
+</script></body></html>
