@@ -1148,7 +1148,7 @@ const CONSULTING_LIST_COLUMN_DEFAULTS = {
 } as const;
 const CONSULTING_CHECKBOX_COL_WIDTH = 40;
 const CONSULTING_IMPORTANT_COL_WIDTH = 40;
-const CONSULTING_ORDER_COL_WIDTH = 88;
+const CONSULTING_ORDER_COL_WIDTH = 44;
 
 export default function ConsultingPage() {
   const [consultations, setConsultations] = useState<Consultation[]>([]);
@@ -1159,6 +1159,8 @@ export default function ConsultingPage() {
   const [orderSaving, setOrderSaving] = useState(false);
   const [orderMessage, setOrderMessage] = useState("");
   const [draggedId, setDraggedId] = useState<number | null>(null);
+  const [dragTargetId, setDragTargetId] = useState<number | null>(null);
+  const activeDragRef = useRef<{ sourceId: number; pointerId: number } | null>(null);
   const orderSavingRef = useRef(false);
 
   const [filterCustomerName, setFilterCustomerName] = useState("");
@@ -1338,6 +1340,22 @@ export default function ConsultingPage() {
       setOrderSaving(false);
       setDraggedId(null);
     }
+  };
+
+  // Pointer capture allows the same compact handle to work with mouse, touch and pen.
+  const getDragTarget = (sourceId: number, x: number, y: number): number | null => {
+    const row = document.elementFromPoint(x, y)?.closest("[data-consultation-order-id]");
+    const targetId = Number(row?.getAttribute("data-consultation-order-id"));
+    const source = filteredConsultations.find((item) => item.id === sourceId);
+    const target = filteredConsultations.find((item) => item.id === targetId);
+    if (!source || !target || source.id === target.id || Boolean(source.isImportant) !== Boolean(target.isImportant)) return null;
+    return target.id;
+  };
+
+  const clearDrag = () => {
+    activeDragRef.current = null;
+    setDraggedId(null);
+    setDragTargetId(null);
   };
 
   const handleSearch = () => {
@@ -1642,7 +1660,7 @@ export default function ConsultingPage() {
 
       <div className="mb-4 overflow-x-auto rounded-lg border border-gray-200 bg-white">
         <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 px-3 py-2 text-xs text-gray-600">
-          <span>순서: ↑ ↓ 버튼 또는 ≡를 끌어 이동 (중요 ★끼리 / 일반 상담끼리)</span>
+          <span>순서: ≡를 끌어 이동 (중요 ★끼리 / 일반 상담끼리)</span>
           <span role="status" className="font-medium text-blue-700">{orderMessage}</span>
         </div>
         <p className="border-b border-gray-100 px-3 py-1.5 text-right text-[11px] text-gray-400">
@@ -1783,18 +1801,11 @@ export default function ConsultingPage() {
               const prevRow = filteredConsultations[idx - 1];
               const nextRow = filteredConsultations[idx + 1];
               const samePriority = (other?: Consultation) => !!other && Boolean(other.isImportant) === Boolean(item.isImportant);
-              const canDrop = draggedId !== null && draggedId !== item.id &&
-                samePriority(filteredConsultations.find((c) => c.id === draggedId)) && !orderSaving;
               return (
                 <tr
                   key={item.id}
-                  onDragOver={(event) => { if (canDrop) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
-                  onDrop={(event) => {
-                    if (!canDrop || draggedId === null) return;
-                    event.preventDefault();
-                    void moveConsultation(draggedId, item.id);
-                  }}
-                  className={`text-gray-700 hover:bg-gray-50 ${item.isImportant ? "bg-amber-50/60" : ""} ${draggedId === item.id ? "opacity-50" : ""}`}
+                  data-consultation-order-id={item.id}
+                  className={`text-gray-700 hover:bg-gray-50 ${item.isImportant ? "bg-amber-50/60" : ""} ${draggedId === item.id ? "opacity-50" : ""} ${dragTargetId === item.id ? "outline outline-2 outline-blue-400 -outline-offset-2" : ""}`}
                 >
                   <td className="row-actions-sticky whitespace-nowrap p-2 align-middle font-medium sm:hidden">
                     <div className="flex min-w-0 items-center gap-2">
@@ -1851,22 +1862,41 @@ export default function ConsultingPage() {
                     </button>
                   </td>
                   <td className="p-1 whitespace-nowrap">
-                    <div className="flex items-center justify-center gap-0.5">
-                      <span draggable={!orderSaving} onDragStart={(event) => {
-                        event.dataTransfer.effectAllowed = "move";
-                        event.dataTransfer.setData("text/plain", String(item.id));
+                    <button
+                      type="button"
+                      disabled={orderSaving}
+                      aria-label={`${titleLabel} 순서 변경 (드래그 또는 방향키)`}
+                      title="끌어서 순서 변경"
+                      style={{ touchAction: "none" }}
+                      className="inline-flex h-8 w-8 cursor-grab touch-none select-none items-center justify-center rounded text-lg text-gray-500 hover:bg-gray-100 active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-30"
+                      onPointerDown={(event) => {
+                        if (orderSavingRef.current || activeDragRef.current || !event.isPrimary || event.button !== 0) return;
+                        event.preventDefault();
+                        activeDragRef.current = { sourceId: item.id, pointerId: event.pointerId };
+                        event.currentTarget.setPointerCapture(event.pointerId);
                         setDraggedId(item.id);
-                      }} onDragEnd={() => setDraggedId(null)}
-                        className="hidden cursor-grab select-none px-1 text-base text-gray-500 sm:inline" title="끌어서 순서 변경" aria-hidden="true">≡</span>
-                      <button type="button" disabled={orderSaving || !samePriority(prevRow)}
-                        onClick={() => prevRow && void moveConsultation(item.id, prevRow.id)}
-                        aria-label={`${titleLabel} 위로 이동`} title="위로 이동"
-                        className="h-7 w-7 rounded border border-gray-200 bg-white text-gray-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-30">↑</button>
-                      <button type="button" disabled={orderSaving || !samePriority(nextRow)}
-                        onClick={() => nextRow && void moveConsultation(item.id, nextRow.id)}
-                        aria-label={`${titleLabel} 아래로 이동`} title="아래로 이동"
-                        className="h-7 w-7 rounded border border-gray-200 bg-white text-gray-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-30">↓</button>
-                    </div>
+                      }}
+                      onPointerMove={(event) => {
+                        const drag = activeDragRef.current;
+                        if (!drag || drag.pointerId !== event.pointerId) return;
+                        setDragTargetId(getDragTarget(drag.sourceId, event.clientX, event.clientY));
+                      }}
+                      onPointerUp={(event) => {
+                        const drag = activeDragRef.current;
+                        if (!drag || drag.pointerId !== event.pointerId) return;
+                        const targetId = getDragTarget(drag.sourceId, event.clientX, event.clientY);
+                        clearDrag();
+                        if (targetId !== null) void moveConsultation(drag.sourceId, targetId);
+                      }}
+                      onPointerCancel={clearDrag}
+                      onLostPointerCapture={clearDrag}
+                      onKeyDown={(event) => {
+                        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                        event.preventDefault();
+                        const target = event.key === "ArrowUp" ? prevRow : nextRow;
+                        if (target && samePriority(target)) void moveConsultation(item.id, target.id);
+                      }}
+                    >≡</button>
                   </td>
                   <td className="p-2 sm:p-3 whitespace-nowrap truncate">{idx + 1}</td>
                   <td className="p-2 sm:p-3 text-left font-medium overflow-hidden">
