@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ResizableTh } from "@/components/table/ResizableTh";
 import { useResizableTableColumns } from "@/lib/useResizableTableColumns";
-import { compareImportantFirst } from "@/lib/importantSort";
+import { sortConsultationList, moveConsultationList } from "@/lib/consultation-list-order";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { AutoSaveStatus } from "@/components/AutoSaveStatus";
 
@@ -91,6 +91,7 @@ type Consultation = {
   designMeetingDone?: boolean;
   /** 중요 고정 — 상담·견적·일정 등 전체 목록 상단 */
   isImportant?: boolean;
+  listOrder?: number | null;
 };
 
 /** 시공예산 숫자 → 콤마 포맷 (예: 33000000 → "33,000,000") */
@@ -1147,6 +1148,7 @@ const CONSULTING_LIST_COLUMN_DEFAULTS = {
 } as const;
 const CONSULTING_CHECKBOX_COL_WIDTH = 40;
 const CONSULTING_IMPORTANT_COL_WIDTH = 40;
+const CONSULTING_ORDER_COL_WIDTH = 88;
 
 export default function ConsultingPage() {
   const [consultations, setConsultations] = useState<Consultation[]>([]);
@@ -1154,6 +1156,10 @@ export default function ConsultingPage() {
   const [editId, setEditId] = useState<number | null>(null);
   const [picList, setPicList] = useState<PicItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [orderSaving, setOrderSaving] = useState(false);
+  const [orderMessage, setOrderMessage] = useState("");
+  const [draggedId, setDraggedId] = useState<number | null>(null);
+  const orderSavingRef = useRef(false);
 
   const [filterCustomerName, setFilterCustomerName] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
@@ -1207,11 +1213,7 @@ export default function ConsultingPage() {
       return true;
     });
 
-    return [...filtered].sort((a, b) => {
-      const imp = compareImportantFirst(a.isImportant, b.isImportant);
-      if (imp !== 0) return imp;
-      return b.id - a.id;
-    });
+    return sortConsultationList(filtered);
   }, [
     consultations,
     showCompleted,
@@ -1271,6 +1273,7 @@ export default function ConsultingPage() {
             contractMeetingDone: Boolean(item.contractMeetingDone),
             designMeetingDone: Boolean(item.designMeetingDone),
             isImportant: Boolean(item.isImportant),
+            listOrder: item.listOrder == null ? null : Number(item.listOrder),
           }))
         );
       })
@@ -1297,6 +1300,43 @@ export default function ConsultingPage() {
       setSelectedIds(new Set(filteredConsultations.map((c) => c.id)));
     } else {
       setSelectedIds(new Set());
+    }
+  };
+
+  const moveConsultation = async (sourceId: number, targetId: number) => {
+    if (orderSavingRef.current) return;
+    const beforeIds = sortConsultationList(consultations).map((item) => item.id);
+    const orderedIds = moveConsultationList(consultations, filteredConsultations.map((item) => item.id), sourceId, targetId);
+    if (!orderedIds) return;
+    orderSavingRef.current = true;
+    setOrderSaving(true);
+    setOrderMessage("순서 저장 중…");
+    try {
+      const res = await fetch("/api/consultations/order", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ beforeIds, orderedIds }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409) await loadFromDb();
+        throw new Error(data.error || "순서 저장에 실패했습니다.");
+      }
+      if (!Array.isArray(data.orderedIds) || data.orderedIds.length !== orderedIds.length ||
+          orderedIds.some((id, index) => id !== data.orderedIds[index])) {
+        await loadFromDb();
+        throw new Error("저장된 순서를 확인하지 못했습니다.");
+      }
+      const ranks = new Map(orderedIds.map((id, index) => [id, index + 1]));
+      setConsultations((prev) => prev.map((item) => ranks.has(item.id) ? { ...item, listOrder: ranks.get(item.id)! } : item));
+      setOrderMessage("순서 저장 완료");
+    } catch (err) {
+      setOrderMessage(err instanceof Error ? err.message : "순서 저장에 실패했습니다.");
+    } finally {
+      orderSavingRef.current = false;
+      setOrderSaving(false);
+      setDraggedId(null);
     }
   };
 
@@ -1342,6 +1382,7 @@ export default function ConsultingPage() {
   };
 
   const handleToggleImportant = (item: Consultation) => {
+    if (orderSavingRef.current) return;
     const nextImportant = !item.isImportant;
     setConsultations((prev) =>
       prev.map((c) => (c.id === item.id ? { ...c, isImportant: nextImportant } : c))
@@ -1600,6 +1641,10 @@ export default function ConsultingPage() {
       </div>
 
       <div className="mb-4 overflow-x-auto rounded-lg border border-gray-200 bg-white">
+        <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 px-3 py-2 text-xs text-gray-600">
+          <span>순서: ↑ ↓ 버튼 또는 ≡를 끌어 이동 (중요 ★끼리 / 일반 상담끼리)</span>
+          <span role="status" className="font-medium text-blue-700">{orderMessage}</span>
+        </div>
         <p className="border-b border-gray-100 px-3 py-1.5 text-right text-[11px] text-gray-400">
           헤더 오른쪽 끝을 드래그하면 칸 너비를 조절할 수 있습니다.{" "}
           <button
@@ -1614,13 +1659,14 @@ export default function ConsultingPage() {
           className="w-full text-center text-sm table-fixed"
           style={{
             minWidth:
-              tableMinWidth + CONSULTING_CHECKBOX_COL_WIDTH + CONSULTING_IMPORTANT_COL_WIDTH,
+              tableMinWidth + CONSULTING_CHECKBOX_COL_WIDTH + CONSULTING_IMPORTANT_COL_WIDTH + CONSULTING_ORDER_COL_WIDTH,
           }}
         >
           <colgroup>
             <col className="sm:hidden" style={{ width: colWidths.mobileTitle }} />
             <col className="hidden sm:table-column" style={{ width: CONSULTING_CHECKBOX_COL_WIDTH }} />
             <col className="hidden sm:table-column" style={{ width: CONSULTING_IMPORTANT_COL_WIDTH }} />
+            <col style={{ width: CONSULTING_ORDER_COL_WIDTH }} />
             <col style={{ width: colWidths.no }} />
             <col style={{ width: colWidths.title }} />
             <col style={{ width: colWidths.status }} />
@@ -1676,6 +1722,7 @@ export default function ConsultingPage() {
               >
                 중요
               </th>
+              <th className="p-2 whitespace-nowrap">순서</th>
               <ResizableTh colId="no" width={colWidths.no} onResizeStart={startColumnResize}>
                 No.
               </ResizableTh>
@@ -1733,10 +1780,21 @@ export default function ConsultingPage() {
                 </button>
               );
               const titleLabel = (item.title ?? "").trim() || "-";
+              const prevRow = filteredConsultations[idx - 1];
+              const nextRow = filteredConsultations[idx + 1];
+              const samePriority = (other?: Consultation) => !!other && Boolean(other.isImportant) === Boolean(item.isImportant);
+              const canDrop = draggedId !== null && draggedId !== item.id &&
+                samePriority(filteredConsultations.find((c) => c.id === draggedId)) && !orderSaving;
               return (
                 <tr
                   key={item.id}
-                  className={`text-gray-700 hover:bg-gray-50 ${item.isImportant ? "bg-amber-50/60" : ""}`}
+                  onDragOver={(event) => { if (canDrop) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
+                  onDrop={(event) => {
+                    if (!canDrop || draggedId === null) return;
+                    event.preventDefault();
+                    void moveConsultation(draggedId, item.id);
+                  }}
+                  className={`text-gray-700 hover:bg-gray-50 ${item.isImportant ? "bg-amber-50/60" : ""} ${draggedId === item.id ? "opacity-50" : ""}`}
                 >
                   <td className="row-actions-sticky whitespace-nowrap p-2 align-middle font-medium sm:hidden">
                     <div className="flex min-w-0 items-center gap-2">
@@ -1750,6 +1808,7 @@ export default function ConsultingPage() {
                       <button
                         type="button"
                         onClick={() => handleToggleImportant(item)}
+                        disabled={orderSaving}
                         className={`shrink-0 text-base leading-none ${
                           item.isImportant ? "text-amber-500" : "text-gray-300 hover:text-amber-400"
                         }`}
@@ -1781,6 +1840,7 @@ export default function ConsultingPage() {
                     <button
                       type="button"
                       onClick={() => handleToggleImportant(item)}
+                        disabled={orderSaving}
                       className={`text-base leading-none ${
                         item.isImportant ? "text-amber-500" : "text-gray-300 hover:text-amber-400"
                       }`}
@@ -1789,6 +1849,24 @@ export default function ConsultingPage() {
                     >
                       ★
                     </button>
+                  </td>
+                  <td className="p-1 whitespace-nowrap">
+                    <div className="flex items-center justify-center gap-0.5">
+                      <span draggable={!orderSaving} onDragStart={(event) => {
+                        event.dataTransfer.effectAllowed = "move";
+                        event.dataTransfer.setData("text/plain", String(item.id));
+                        setDraggedId(item.id);
+                      }} onDragEnd={() => setDraggedId(null)}
+                        className="hidden cursor-grab select-none px-1 text-base text-gray-500 sm:inline" title="끌어서 순서 변경" aria-hidden="true">≡</span>
+                      <button type="button" disabled={orderSaving || !samePriority(prevRow)}
+                        onClick={() => prevRow && void moveConsultation(item.id, prevRow.id)}
+                        aria-label={`${titleLabel} 위로 이동`} title="위로 이동"
+                        className="h-7 w-7 rounded border border-gray-200 bg-white text-gray-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-30">↑</button>
+                      <button type="button" disabled={orderSaving || !samePriority(nextRow)}
+                        onClick={() => nextRow && void moveConsultation(item.id, nextRow.id)}
+                        aria-label={`${titleLabel} 아래로 이동`} title="아래로 이동"
+                        className="h-7 w-7 rounded border border-gray-200 bg-white text-gray-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-30">↓</button>
+                    </div>
                   </td>
                   <td className="p-2 sm:p-3 whitespace-nowrap truncate">{idx + 1}</td>
                   <td className="p-2 sm:p-3 text-left font-medium overflow-hidden">

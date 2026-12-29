@@ -30,6 +30,7 @@ export async function ensureConsultationsColumns() {
     sql`ALTER TABLE consultations ADD COLUMN IF NOT EXISTS schedule_memo TEXT`,
     sql`ALTER TABLE consultations ADD COLUMN IF NOT EXISTS title TEXT`,
     sql`ALTER TABLE consultations ADD COLUMN IF NOT EXISTS is_important BOOLEAN DEFAULT false`,
+    sql`ALTER TABLE consultations ADD COLUMN IF NOT EXISTS consultation_list_order INTEGER`,
   ];
   await Promise.all(alters);
 }

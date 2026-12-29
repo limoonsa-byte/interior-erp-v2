@@ -58,6 +58,7 @@ export async function GET() {
         pic: row.pic,
         note: row.note,
         isImportant: Boolean((row as { is_important?: boolean }).is_important),
+        listOrder: row.consultation_list_order == null ? null : Number(row.consultation_list_order),
         consultedAt: row.consulted_at != null ? String(row.consulted_at) : undefined,
         scope,
         budget: row.budget != null ? String(row.budget) : undefined,
